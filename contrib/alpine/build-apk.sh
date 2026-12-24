@@ -11,6 +11,5 @@ cp /root/.abuild/*.pub /etc/apk/keys/
 mkdir -p /tmp/aport/wazuh-agent && cp /src/contrib/alpine/aport/* /tmp/aport/wazuh-agent/
 cd /tmp/aport/wazuh-agent
 export JOBS=8
-abuild -F checksum
 abuild -F -r -P /src/contrib/alpine/out
 grep '^sha512sums' -A6 APKBUILD
