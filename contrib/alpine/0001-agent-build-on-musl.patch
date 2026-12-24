@@ -1,0 +1,489 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 069ba5b..cb32038 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -308,6 +308,16 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
+   message(STATUS "Compiler hardening: stack protector, _FORTIFY_SOURCE=2, full RELRO${WAZUH_HARDENING_PIE}")
+ endif()
+ 
++# musl gives a new thread 128 KiB of stack, glibc 8 MiB: the agent overflows it as soon as the
++# manager answers. musl takes the executable's PT_GNU_STACK size as the default (capped at 8 MiB).
++if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
++  include(CheckSymbolExists)
++  check_symbol_exists(__GLIBC__ "features.h" WAZUH_HAVE_GLIBC)
++  if(NOT WAZUH_HAVE_GLIBC)
++    string(APPEND CMAKE_EXE_LINKER_FLAGS " -Wl,-z,stack-size=8388608")
++  endif()
++endif()
++
+ # Stack protector for the Windows agent's own binaries.
+ #
+ # - Compile option only. On the link line GCC adds -lssp and every binary imports libssp-0.dll, which the MSI does
+diff --git a/src/client-agent/https_client/src/syncIntake.cpp b/src/client-agent/https_client/src/syncIntake.cpp
+index e93573a..d0cf120 100644
+--- a/src/client-agent/https_client/src/syncIntake.cpp
++++ b/src/client-agent/https_client/src/syncIntake.cpp
+@@ -14,6 +14,10 @@
+ 
+ #include <utility>
+ 
++#ifndef _WIN32
++#include <sys/time.h>
++#endif
++
+ SyncIntake::SyncIntake(std::string socketPath, std::string spoolDir, SessionSink sink)
+     : m_socketPath(std::move(socketPath))
+     , m_spoolDir(std::move(spoolDir))
+diff --git a/src/data_provider/CMakeLists.txt b/src/data_provider/CMakeLists.txt
+index 29baf7a..171a56e 100644
+--- a/src/data_provider/CMakeLists.txt
++++ b/src/data_provider/CMakeLists.txt
+@@ -234,6 +234,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+             services
+             dbus-1
+             browser_extensions)
++
++  # With libdb built from source in the same build, wait for its header and library.
++  if(TARGET libdb_external)
++    add_dependencies(sysinfo libdb_external)
++  endif()
+ endif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+ 
+ if(APPLE)
+diff --git a/src/data_provider/src/extended_sources/users/src/logged_in_users_linux.cpp b/src/data_provider/src/extended_sources/users/src/logged_in_users_linux.cpp
+index 19f8930..5de4876 100644
+--- a/src/data_provider/src/extended_sources/users/src/logged_in_users_linux.cpp
++++ b/src/data_provider/src/extended_sources/users/src/logged_in_users_linux.cpp
+@@ -19,6 +19,11 @@
+ #include <arpa/inet.h>
+ #include <netinet/in.h>
+ 
++// musl's <utmpx.h> does not define it, and its utmpx functions are stubs, so no user is reported.
++#ifndef _PATH_UTMPX
++#define _PATH_UTMPX "/var/run/utmp"
++#endif
++
+ std::mutex LoggedInUsersProvider::utmpxMutex;
+ 
+ const std::map<size_t, std::string> LoggedInUsersProvider::loginTypes =
+diff --git a/src/data_provider/src/extended_sources/wrappers/unix/linux/group_wrapper.hpp b/src/data_provider/src/extended_sources/wrappers/unix/linux/group_wrapper.hpp
+index 1069ef3..b434cef 100644
+--- a/src/data_provider/src/extended_sources/wrappers/unix/linux/group_wrapper.hpp
++++ b/src/data_provider/src/extended_sources/wrappers/unix/linux/group_wrapper.hpp
+@@ -10,6 +10,7 @@
+ #pragma once
+ 
+ #include "file_entry_reader.hpp"
++#include "musl_compat.hpp"
+ #include "igroup_wrapper.hpp"
+ 
+ #include <grp.h>
+@@ -63,6 +64,9 @@ class GroupWrapperLinux : public IGroupWrapperLinux
+         /// @brief Rewind the group-file stream.
+         void setgrent() const override
+         {
++#ifndef __GLIBC__
++            musl_compat::pendingGroup = nullptr;
++#endif
+             ::setgrent();
+         }
+ 
+diff --git a/src/data_provider/src/extended_sources/wrappers/unix/linux/musl_compat.hpp b/src/data_provider/src/extended_sources/wrappers/unix/linux/musl_compat.hpp
+new file mode 100644
+index 0000000..3eb81a4
+--- /dev/null
++++ b/src/data_provider/src/extended_sources/wrappers/unix/linux/musl_compat.hpp
+@@ -0,0 +1,173 @@
++/* Copyright (C) Wazuh Inc.
++ * All rights reserved.
++ *
++ * This program is free software; you can redistribute it
++ * and/or modify it under the terms of the GNU General Public
++ * License (version 2) as published by the FSF - Free Software
++ * Foundation.
++ */
++
++#pragma once
++
++/// @file
++/// getpwent_r(), getgrent_r(), fgetpwent_r() and fgetgrent_r() are GNU extensions that musl does
++/// not provide. These replacements keep the glibc contract used here: 0 on success, ENOENT at the
++/// end, ERANGE when the buffer is too small, with the same entry returned by the next call.
++
++#include <grp.h>
++#include <pwd.h>
++
++#ifndef __GLIBC__
++
++#include <cerrno>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++
++namespace musl_compat
++{
++    /// Entry read but not delivered because the caller's buffer was too small.
++    inline thread_local struct passwd* pendingPasswd = nullptr;
++    inline thread_local struct group* pendingGroup = nullptr;
++
++    inline char* copyString(const char* source, char*& cursor)
++    {
++        if (source == nullptr)
++        {
++            return nullptr;
++        }
++
++        const auto size = std::strlen(source) + 1;
++        auto* target = static_cast<char*>(std::memcpy(cursor, source, size));
++        cursor += size;
++        return target;
++    }
++
++    inline std::size_t length(const char* text)
++    {
++        return text == nullptr ? 0 : std::strlen(text) + 1;
++    }
++
++    inline int copyPasswd(const struct passwd& source, struct passwd* target,
++                          char* buf, std::size_t buflen, struct passwd** result)
++    {
++        const auto needed = length(source.pw_name) + length(source.pw_passwd) + length(source.pw_gecos) +
++                            length(source.pw_dir) + length(source.pw_shell);
++
++        if (needed > buflen)
++        {
++            return ERANGE;
++        }
++
++        *target = source;
++        target->pw_name = copyString(source.pw_name, buf);
++        target->pw_passwd = copyString(source.pw_passwd, buf);
++        target->pw_gecos = copyString(source.pw_gecos, buf);
++        target->pw_dir = copyString(source.pw_dir, buf);
++        target->pw_shell = copyString(source.pw_shell, buf);
++        *result = target;
++        return 0;
++    }
++
++    inline int copyGroup(const struct group& source, struct group* target,
++                         char* buf, std::size_t buflen, struct group** result)
++    {
++        std::size_t members = 0;
++        auto needed = length(source.gr_name) + length(source.gr_passwd);
++
++        for (char** member = source.gr_mem; member != nullptr && *member != nullptr; ++member)
++        {
++            ++members;
++            needed += length(*member);
++        }
++
++        // The member pointers go first, aligned inside the caller's buffer.
++        const auto padding = (alignof(char*) - reinterpret_cast<std::uintptr_t>(buf) % alignof(char*)) % alignof(char*);
++        const auto pointers = (members + 1) * sizeof(char*);
++
++        if (padding + pointers + needed > buflen)
++        {
++            return ERANGE;
++        }
++
++        auto** list = reinterpret_cast<char**>(buf + padding);
++        char* cursor = buf + padding + pointers;
++
++        *target = source;
++        target->gr_name = copyString(source.gr_name, cursor);
++        target->gr_passwd = copyString(source.gr_passwd, cursor);
++
++        for (std::size_t i = 0; i < members; ++i)
++        {
++            list[i] = copyString(source.gr_mem[i], cursor);
++        }
++
++        list[members] = nullptr;
++        target->gr_mem = list;
++        *result = target;
++        return 0;
++    }
++} // namespace musl_compat
++
++inline int getpwent_r(struct passwd* pwd, char* buf, std::size_t buflen, struct passwd** result)
++{
++    *result = nullptr;
++    errno = 0;
++    auto* entry = musl_compat::pendingPasswd != nullptr ? musl_compat::pendingPasswd : ::getpwent();
++
++    if (entry == nullptr)
++    {
++        return errno != 0 ? errno : ENOENT;
++    }
++
++    const int ret = musl_compat::copyPasswd(*entry, pwd, buf, buflen, result);
++    musl_compat::pendingPasswd = ret == ERANGE ? entry : nullptr;
++    return ret;
++}
++
++inline int getgrent_r(struct group* grp, char* buf, std::size_t buflen, struct group** result)
++{
++    *result = nullptr;
++    errno = 0;
++    auto* entry = musl_compat::pendingGroup != nullptr ? musl_compat::pendingGroup : ::getgrent();
++
++    if (entry == nullptr)
++    {
++        return errno != 0 ? errno : ENOENT;
++    }
++
++    const int ret = musl_compat::copyGroup(*entry, grp, buf, buflen, result);
++    musl_compat::pendingGroup = ret == ERANGE ? entry : nullptr;
++    return ret;
++}
++
++// The stream callers go back to the start of the line on ERANGE (see readFileEntry()).
++inline int fgetpwent_r(FILE* stream, struct passwd* pwd, char* buf, std::size_t buflen, struct passwd** result)
++{
++    *result = nullptr;
++    errno = 0;
++    auto* entry = ::fgetpwent(stream);
++
++    if (entry == nullptr)
++    {
++        return errno != 0 ? errno : ENOENT;
++    }
++
++    return musl_compat::copyPasswd(*entry, pwd, buf, buflen, result);
++}
++
++inline int fgetgrent_r(FILE* stream, struct group* grp, char* buf, std::size_t buflen, struct group** result)
++{
++    *result = nullptr;
++    errno = 0;
++    auto* entry = ::fgetgrent(stream);
++
++    if (entry == nullptr)
++    {
++        return errno != 0 ? errno : ENOENT;
++    }
++
++    return musl_compat::copyGroup(*entry, grp, buf, buflen, result);
++}
++
++#endif // __GLIBC__
+diff --git a/src/data_provider/src/extended_sources/wrappers/unix/linux/passwd_wrapper.hpp b/src/data_provider/src/extended_sources/wrappers/unix/linux/passwd_wrapper.hpp
+index 8e3ebb1..a05dd34 100644
+--- a/src/data_provider/src/extended_sources/wrappers/unix/linux/passwd_wrapper.hpp
++++ b/src/data_provider/src/extended_sources/wrappers/unix/linux/passwd_wrapper.hpp
+@@ -10,6 +10,7 @@
+ #pragma once
+ 
+ #include "file_entry_reader.hpp"
++#include "musl_compat.hpp"
+ #include "ipasswd_wrapper.hpp"
+ 
+ /// @brief Wrapper class for functions related to the passwd database.
+@@ -38,6 +39,9 @@ class PasswdWrapperLinux : public IPasswdWrapperLinux
+         /// @brief Rewinds the passwd database to the beginning.
+         void setpwent() override
+         {
++#ifndef __GLIBC__
++            musl_compat::pendingPasswd = nullptr;
++#endif
+             ::setpwent();
+         }
+ 
+diff --git a/src/data_provider/src/extended_sources/wrappers/unix/linux/pread_wrapper.hpp b/src/data_provider/src/extended_sources/wrappers/unix/linux/pread_wrapper.hpp
+index 747fecc..be9fb5e 100644
+--- a/src/data_provider/src/extended_sources/wrappers/unix/linux/pread_wrapper.hpp
++++ b/src/data_provider/src/extended_sources/wrappers/unix/linux/pread_wrapper.hpp
+@@ -36,7 +36,13 @@ class PreadWrapper : public IPreadWrapper
+         ssize_t pread(int fd, void* buffer, size_t count, uint64_t offset) override
+         {
+             // pread64 because the build does not set _FILE_OFFSET_BITS, so pread takes a 32-bit offset on 32-bit targets.
++#ifdef __GLIBC__
+             return ::pread64(fd, buffer, count, static_cast<off64_t>(offset));
++#else
++            // musl has no LFS64 names: its off_t is 64-bit on every target.
++            static_assert(sizeof(off_t) == 8, "off_t must be 64-bit");
++            return ::pread(fd, buffer, count, static_cast<off_t>(offset));
++#endif
+         }
+ 
+         /// @brief Closes a file descriptor.
+diff --git a/src/data_provider/src/packages/packageLinuxApk.hpp b/src/data_provider/src/packages/packageLinuxApk.hpp
+new file mode 100644
+index 0000000..cf48862
+--- /dev/null
++++ b/src/data_provider/src/packages/packageLinuxApk.hpp
+@@ -0,0 +1,96 @@
++/*
++ * Wazuh SYSINFO
++ * Copyright (C) Wazuh Inc.
++ *
++ * This program is free software; you can redistribute it
++ * and/or modify it under the terms of the GNU General Public
++ * License (version 2) as published by the FSF - Free Software
++ * Foundation.
++ */
++
++#ifndef _PACKAGE_LINUX_APK_HPP
++#define _PACKAGE_LINUX_APK_HPP
++
++#include <cstdlib>
++#include <fstream>
++#include <functional>
++#include <string>
++#include "json.hpp"
++#include "sharedDefs.h"
++
++constexpr auto APK_DB_PATH {"/lib/apk/db/installed"};
++
++/**
++ * @brief Reads apk's installed database: one "K:value" per line, one blank line after each package.
++ * @param input    Stream over the database
++ * @param callback Callback to be called for every package
++ */
++inline void parseApkDb(std::istream& input, const std::function<void(nlohmann::json&)>& callback)
++{
++    const auto empty = []()
++    {
++        return nlohmann::json
++        {
++            {"name", ""}, {"priority", UNKNOWN_VALUE}, {"category", UNKNOWN_VALUE}, {"size", 0},
++            {"multiarch", ""}, {"architecture", UNKNOWN_VALUE}, {"source", UNKNOWN_VALUE},
++            {"version_", UNKNOWN_VALUE}, {"type", "apk"}, {"path", UNKNOWN_VALUE},
++            {"vendor", UNKNOWN_VALUE}, {"description", UNKNOWN_VALUE}
++        };
++    };
++    auto package = empty();
++    const auto flush = [&]()
++    {
++        if (!package["name"].get_ref<const std::string&>().empty())
++        {
++            callback(package);
++        }
++
++        package = empty();
++    };
++    std::string line;
++
++    while (std::getline(input, line))
++    {
++        if (line.empty())
++        {
++            flush();
++        }
++        else if (line.size() > 2 && line[1] == ':')
++        {
++            const auto value = line.substr(2);
++
++            switch (line[0])
++            {
++                case 'P': package["name"] = value; break;
++
++                case 'V': package["version_"] = value; break;
++
++                case 'A': package["architecture"] = value; break;
++
++                case 'I': package["size"] = std::strtoll(value.c_str(), nullptr, 10); break;
++
++                case 'T': package["description"] = value; break;
++
++                case 'm': package["vendor"] = value; break;
++
++                case 'o': package["source"] = value; break;
++
++                default: break;
++            }
++        }
++    }
++
++    flush();
++}
++
++inline void getApkInfo(const std::function<void(nlohmann::json&)>& callback)
++{
++    std::ifstream db {APK_DB_PATH};
++
++    if (db.is_open())
++    {
++        parseApkDb(db, callback);
++    }
++}
++
++#endif // _PACKAGE_LINUX_APK_HPP
+diff --git a/src/data_provider/src/packages/packageLinuxDataRetriever.h b/src/data_provider/src/packages/packageLinuxDataRetriever.h
+index 8f66634..29e2f4b 100644
+--- a/src/data_provider/src/packages/packageLinuxDataRetriever.h
++++ b/src/data_provider/src/packages/packageLinuxDataRetriever.h
+@@ -17,6 +17,7 @@
+ #include "json.hpp"
+ #include "sharedDefs.h"
+ #include "utilsWrapperLinux.hpp"
++#include "packageLinuxApk.hpp"
+ 
+ /**
+  * @brief Fills a JSON object with all available rpm-related information
+@@ -71,6 +72,9 @@ class FactoryPackagesCreator final
+             {
+                 getSnapInfo(callback);
+             }
++
++            // No-op where the apk database does not exist.
++            getApkInfo(callback);
+         }
+ 
+         static void getPythonPackages(std::unordered_set<std::string>& pythonPackages)
+diff --git a/src/external/CMakeLists.txt b/src/external/CMakeLists.txt
+index 21ba7b2..53b81e1 100644
+--- a/src/external/CMakeLists.txt
++++ b/src/external/CMakeLists.txt
+@@ -594,7 +594,7 @@ if(IS_LINUX AND IS_AGENT)
+       libdb_external
+       SOURCE_DIR ${EXTERNAL_DIR}/libdb/build_unix
+       CONFIGURE_COMMAND
+-        ${CMAKE_COMMAND} -E env ${DEPS_CFLAGS_ENV} CPPFLAGS=-fPIC
++        ${CMAKE_COMMAND} -E env ${DEPS_CFLAGS_ENV} "CPPFLAGS=-fPIC -std=gnu99"
+         ${EXTERNAL_DIR}/libdb/dist/configure --with-cryptography=no
+         --disable-queue --disable-heap --disable-partition
+         --disable-mutexsupport --disable-replication --disable-verify
+@@ -1469,7 +1469,14 @@ if(IS_LINUX AND IS_AGENT)
+       "-L${EXTERNAL_DIR}/openssl" "-L${EXTERNAL_DIR}/zlib"
+       "-L${EXTERNAL_DIR}/popt/build/output/src/.libs"
+       "-L${EXTERNAL_DIR}/sqlite" "-L${EXTERNAL_DIR}/lua")
+-  string(JOIN " " RPM_CFLAGS_STR "-fPIC" ${DEPS_CFLAGS_LIST} ${RPM_INC_PATHS} ${RPM_LIB_PATHS})
++  # GLOB_BRACE is a GNU extension that musl does not have.
++  include(CheckSymbolExists)
++  check_symbol_exists(GLOB_BRACE "glob.h" HAVE_GLOB_BRACE)
++  set(RPM_COMPAT_FLAGS)
++  if(NOT HAVE_GLOB_BRACE)
++    set(RPM_COMPAT_FLAGS "-DGLOB_BRACE=0")
++  endif()
++  string(JOIN " " RPM_CFLAGS_STR "-fPIC" ${DEPS_CFLAGS_LIST} ${RPM_COMPAT_FLAGS} ${RPM_INC_PATHS} ${RPM_LIB_PATHS})
+ 
+   if(EXISTS ${EXTERNAL_DIR}/rpm/builddir/librpm.a)
+     message(STATUS "Using precompiled RPM library")
+diff --git a/src/rootcheck/src/os_string.c b/src/rootcheck/src/os_string.c
+index f58f6a9..d06c631 100644
+--- a/src/rootcheck/src/os_string.c
++++ b/src/rootcheck/src/os_string.c
+@@ -44,9 +44,9 @@
+ #include <unistd.h>
+ #include <netinet/in.h>
+ 
+-#if defined(__APPLE__) || defined(ALPINE)
++#if defined(__APPLE__) || (defined(__linux__) && !defined(__GLIBC__))
+ 
+-/* For some reason darwin does not have that */
++/* Neither darwin nor musl has <a.out.h> */
+ struct exec {
+     unsigned long a_info;         /* Use macros N_MAGIC, etc for access */
+     unsigned char   a_machtype;   /* machine type */
+diff --git a/src/shared_modules/file_helper/filesystem/src/filesystem_wrapper_unix.cpp b/src/shared_modules/file_helper/filesystem/src/filesystem_wrapper_unix.cpp
+index 315cbff..ff84aa9 100644
+--- a/src/shared_modules/file_helper/filesystem/src/filesystem_wrapper_unix.cpp
++++ b/src/shared_modules/file_helper/filesystem/src/filesystem_wrapper_unix.cpp
+@@ -1,5 +1,6 @@
+ #include <filesystem_wrapper.hpp>
+ 
++#include <fcntl.h>
+ #include <sys/file.h>
+ #include <unistd.h>
+ 

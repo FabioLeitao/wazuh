@@ -1,0 +1,23 @@
+#!/sbin/openrc-run
+description="Wazuh agent"
+
+depend() {
+	need net
+	after firewall
+}
+
+start() {
+	ebegin "Starting Wazuh agent"
+	/var/ossec/bin/wazuh-control start
+	eend $?
+}
+
+stop() {
+	ebegin "Stopping Wazuh agent"
+	/var/ossec/bin/wazuh-control stop
+	eend $?
+}
+
+status() {
+	/var/ossec/bin/wazuh-control status
+}

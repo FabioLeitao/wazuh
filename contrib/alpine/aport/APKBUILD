@@ -1,0 +1,41 @@
+# Maintainer:
+pkgname=wazuh-agent
+pkgver=5.0.0
+pkgrel=2
+pkgdesc="Wazuh security agent"
+url="https://wazuh.com"
+arch="x86_64"
+license="GPL-2.0-only"
+depends="libstdc++ libgcc procps-ng"
+makedepends="build-base cmake linux-headers bash curl git perl python3 autoconf automake libtool
+	pkgconf procps flex bison file expat-dev coreutils"
+# net: the external dependencies are still fetched by "make deps"
+options="net !check !tracedeps"
+install="$pkgname.pre-install"
+source="$pkgname-$pkgver.tar.gz::https://github.com/wazuh/wazuh/archive/refs/tags/v$pkgver.tar.gz
+	0001-agent-build-on-musl.patch
+	$pkgname.initd
+	"
+builddir="$srcdir/wazuh-$pkgver"
+
+build() {
+	# abuild defaults to Ninja; the Wazuh Makefile runs "cmake" and then "make"
+	export CMAKE_GENERATOR="Unix Makefiles"
+	make -C src TARGET=agent EXTERNAL_SRC_ONLY=yes deps
+	make -C src TARGET=agent EXTERNAL_SRC_ONLY=yes -j${JOBS:-8}
+}
+
+package() {
+	USER_LANGUAGE=en USER_NO_STOP=y USER_INSTALL_TYPE=agent USER_DIR="$pkgdir/var/ossec" \
+	USER_BINARYINSTALL=y USER_UPDATE=n USER_AUTO_START=n USER_AGENT_MANAGER_IP=MANAGER_IP \
+	USER_ENABLE_ACTIVE_RESPONSE=y USER_ENABLE_SYSCHECK=y USER_ENABLE_ROOTCHECK=y \
+	USER_ENABLE_SYSCOLLECTOR=y USER_ENABLE_SCA=y ./install.sh
+	# install.sh writes USER_DIR, here the staging directory, into the configuration
+	sed -i "s|$pkgdir||g" "$pkgdir/var/ossec/etc/ossec.conf"
+	install -Dm755 "$srcdir/$pkgname.initd" "$pkgdir/etc/init.d/$pkgname"
+}
+sha512sums="
+e482b828619a40fcf7913ea0814abbe826899902da7126b3f8a4426d9e96ef8c7b9af71865503a13b73ce44f9a590166a7304a2d227e90060b2d6ad0de697ec5  wazuh-agent-5.0.0.tar.gz
+f28b5636fd9724b9fbcbbfdb7337318da7968622f577a78823a88168abd806cdc92bfd4ee418c1c5d934c370bf9b41b18bca839c6479af02fd307f220ff5defb  0001-agent-build-on-musl.patch
+48cf3f9cf81d8365c7e6f55b4272c434cf52437f8b765170696c9c87e02e24240fb9fe72aafeed31a7f5507b64ba32b4cbb9f9e606b9df1ee39063a73385fd05  wazuh-agent.initd
+"
